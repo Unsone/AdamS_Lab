@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+data/
+runs/
+smoke/
+*.pt
+*.bin
+test-output.txt
+init-output.txt
+.uv-cache/
+smoke-output.txt

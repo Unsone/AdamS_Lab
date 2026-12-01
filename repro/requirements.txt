@@ -1,0 +1,5 @@
+# Install torch separately with the cu124 index (see README).
+numpy>=1.26,<3
+tiktoken>=0.7,<1
+datasets>=3,<5
+matplotlib>=3.8,<4

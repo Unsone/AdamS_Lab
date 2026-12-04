@@ -23,7 +23,7 @@ except ImportError:
     from train import evaluate, validate_cuda, write_json
 
 
-def evaluate_run(directory, data_dir=None, device="cuda", dtype=None):
+def evaluate_run(directory, data_dir=None, device="cuda", dtype=None, checkpoint="final"):
     directory = Path(directory)
     config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
     result_path = directory / "result.json"
@@ -50,9 +50,18 @@ def evaluate_run(directory, data_dir=None, device="cuda", dtype=None):
         if metadata["splits"]["test"]["sha256"] != test_hash:
             raise ValueError("test data checksum mismatch")
     # Only load trusted local checkpoints: RNG state includes Python objects.
-    saved = torch.load(directory / "checkpoint.pt", map_location="cpu", weights_only=False)
-    if saved["step"] != result["step"] or saved["order_digest"].hex() != result["data_order_sha256"]:
-        raise ValueError("checkpoint does not match completed result")
+    if checkpoint == "best":
+        saved = torch.load(directory / "best_model.pt", map_location="cpu", weights_only=True)
+        expected = result.get("best_eval")
+        if expected is None or saved["evaluation"] != expected or saved["step"] != expected["step"]:
+            raise ValueError("best checkpoint does not match completed result")
+    elif checkpoint == "final":
+        saved = torch.load(directory / "checkpoint.pt", map_location="cpu", weights_only=False)
+        if saved["step"] != result["step"] or saved["order_digest"].hex() != result["data_order_sha256"]:
+            raise ValueError("checkpoint does not match completed result")
+    else:
+        raise ValueError("checkpoint must be final or best")
+    evaluation_step = saved["step"]
     model = GPT(GPTConfig(**config["model"]))
     model.load_state_dict(saved["model"])
     del saved
@@ -65,11 +74,11 @@ def evaluate_run(directory, data_dir=None, device="cuda", dtype=None):
                            config["model"]["block_size"], device, dtype)
     finally:
         tokens._mmap.close()
-    report = dict(step=result["step"], checkpoint="final", test_sha256=test_hash,
+    report = dict(step=evaluation_step, training_step=result["step"], checkpoint=checkpoint, test_sha256=test_hash,
                   training_result_sha256=sha256(result_path), data_provenance=metadata,
                   device=device, dtype=dtype,
                   **{k.replace("val_", "test_"): v for k, v in metrics.items()})
-    write_json(directory / "test_result.json", report)
+    write_json(directory / ("test_best_result.json" if checkpoint == "best" else "test_result.json"), report)
     print(directory.name, json.dumps(report), flush=True)
     return report
 
@@ -81,6 +90,7 @@ if __name__ == "__main__":
     ap.add_argument("--run_dir", type=Path, help="evaluate just one run")
     ap.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     ap.add_argument("--dtype", choices=["float16", "float32"])
+    ap.add_argument("--checkpoint", choices=["final", "best"], default="final")
     args = ap.parse_args()
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     directories = [args.run_dir] if args.run_dir else [args.runs_dir / name for name, _, _ in GRID]
@@ -91,7 +101,7 @@ if __name__ == "__main__":
             print("Skipping incomplete run:", directory)
             continue
         try:
-            evaluate_run(directory, args.data_dir, args.device, args.dtype)
+            evaluate_run(directory, args.data_dir, args.device, args.dtype, args.checkpoint)
         except Exception as error:
             failed = True
             print("Test evaluation failed:", directory, str(error), flush=True)

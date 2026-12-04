@@ -355,6 +355,13 @@ def run(args):
                 result = dict(step=step, **evaluate(model, data["val"], args.batch_size,
                                                    args.block_size, args.device, args.dtype))
                 history.append(result)
+                best_eval = min(history, key=lambda r: r["val_loss"])
+                if result is best_eval:
+                    # Inference-only checkpoint; keep the latest full optimizer
+                    # checkpoint separately for exact training resumption.
+                    torch.save(dict(model=model.state_dict(), step=step, evaluation=result,
+                                    data_order_sha256=order_digest.hex()), out / "best_model.tmp")
+                    os.replace(out / "best_model.tmp", out / "best_model.pt")
                 append_json(out / "metrics.jsonl", result)
                 print(json.dumps(result), flush=True)
                 if args.device == "cuda":
@@ -374,6 +381,7 @@ def run(args):
         write_json(out / "result.json", dict(status="completed", step=args.max_iters,
                    train_loss=last_loss, elapsed_seconds=elapsed + time.perf_counter() - clock_start,
                    skipped_steps=skipped, data_order_sha256=order_digest.hex(),
+                   best_eval=min(history, key=lambda r: r["val_loss"]),
                    final_eval=history[-1], best_val_ppl=min(r["val_ppl"] for r in history
                                                            if r["val_ppl"] is not None)))
     except Exception as error:

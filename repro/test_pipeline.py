@@ -75,6 +75,25 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(np.fromfile(path, dtype="<u2").tolist(), [97, 98, 10, 99])
             self.assertEqual(meta["bytes"], 8)
 
+    def test_best_model_is_preserved_when_later_validation_worsens(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for split in ("train", "val"):
+                (np.arange(73) % 31).astype("<u2").tofile(root / f"{split}.bin")
+            with patch("sys.argv", ["train", "--data_dir", str(root), "--out_dir", str(root / "run"),
+                    "--device", "cpu", "--dtype", "float32", "--max_iters", "4", "--warmup_iters", "1",
+                    "--eval_interval", "2", "--batch_size", "2", "--block_size", "8", "--n_layer", "1",
+                    "--n_head", "2", "--n_embd", "16", "--vocab_size", "31"]):
+                args = train.parse_args()
+            with patch("repro.train.evaluate", side_effect=[dict(val_loss=1., val_ppl=float(np.exp(1)), val_tokens=72),
+                                                           dict(val_loss=2., val_ppl=float(np.exp(2)), val_tokens=72)]):
+                train.run(args)
+            best = torch.load(root / "run/best_model.pt", weights_only=True)
+            final = torch.load(root / "run/checkpoint.pt", weights_only=False)
+            self.assertEqual(best["step"], 2)
+            self.assertEqual(final["step"], 4)
+            self.assertTrue(any(not torch.equal(best["model"][k], final["model"][k]) for k in best["model"]))
+
     def test_interrupted_resume_and_test_evaluation_for_all_three_optimizers(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -102,6 +121,12 @@ class PipelineTests(unittest.TestCase):
                 test = evaluate_run(args.out_dir, data, device="cpu", dtype="float32")
                 self.assertEqual(test["test_tokens"], 46)
                 self.assertEqual(test["checkpoint"], "final")
+                best_test = evaluate_run(args.out_dir, data, device="cpu", dtype="float32", checkpoint="best")
+                self.assertEqual(best_test["step"], result["best_eval"]["step"])
+                self.assertEqual(best_test["training_step"], 4)
+                self.assertEqual(best_test["checkpoint"], "best")
+                best_model = torch.load(Path(args.out_dir) / "best_model.pt", weights_only=True)
+                self.assertEqual(best_model["evaluation"], min(full["history"], key=lambda r: r["val_loss"]))
                 if optimizer == "adam_s_dynamic":
                     original = (data / "test.bin").read_bytes()
                     # Alter a valid token: vocabulary checks alone cannot detect it.

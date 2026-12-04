@@ -43,6 +43,12 @@ nohup bash repro/run_grid.sh > grid.log 2>&1 &
 
 GPU0 顺序跑两档 Adam，再跑动态版 2.5e-3；GPU1 顺序跑两档固定 Adam-S，再跑动态版 5e-3。完成后 GPU0 独立评估各组最终 checkpoint 的 test ppl，再汇总。单组失败不阻止其他点尝试，最终通过退出码报告失败。
 
+默认选择物理 0/1 号卡。通过 GPU_ADAM / GPU_ADAM_S 明确指定两张可用卡；两条队列和训练后的测试评估均使用所选卡。不要仅在外层设置 CUDA_VISIBLE_DEVICES 来重映射，因为每个子进程会单独指定设备。例如使用物理 1/2 号卡：
+
+```bash
+GPU_ADAM=1 GPU_ADAM_S=2 nohup bash repro/run_grid.sh > grid.log 2>&1 &
+```
+
 ```bash
 tail -f grid.log
 tail -f runs/adam_lr5e-5.console.log

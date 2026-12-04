@@ -12,8 +12,9 @@ from torch.nn import functional as F
 
 from repro.adam_s import tensor_scales
 from repro.model import GPT, GPTConfig
-from repro.prepare_wikitext103 import write_rows
+from repro.prepare_wikitext103 import write_rows, sha256
 from repro import train
+from repro.evaluate_test import evaluate_run
 
 
 class PipelineTests(unittest.TestCase):
@@ -74,15 +75,18 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(np.fromfile(path, dtype="<u2").tolist(), [97, 98, 10, 99])
             self.assertEqual(meta["bytes"], 8)
 
-    def test_interrupted_resume_matches_uninterrupted_for_both_optimizers(self):
+    def test_interrupted_resume_and_test_evaluation_for_all_three_optimizers(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             data = root / "data"
             data.mkdir()
-            for split, n in (("train", 137), ("val", 54)):
+            for split, n in (("train", 137), ("val", 54), ("test", 47)):
                 (np.arange(n) % 31).astype("<u2").tofile(data / f"{split}.bin")
+            metadata = dict(dataset="Salesforce/wikitext", config="wikitext-103-raw-v1", tokenizer="gpt2",
+                            splits={s: {"sha256": sha256(data / f"{s}.bin")} for s in ("train", "val", "test")})
+            (data / "metadata.json").write_text(json.dumps(metadata))
             reference_digest = None
-            for optimizer in ("adam", "adam_s"):
+            for optimizer in ("adam", "adam_s", "adam_s_dynamic"):
                 with patch("sys.argv", ["train", "--data_dir", str(data), "--device", "cpu",
                      "--dtype", "float32", "--max_iters", "4", "--warmup_iters", "1",
                      "--batch_size", "2", "--block_size", "8", "--n_layer", "1",
@@ -95,6 +99,16 @@ class PipelineTests(unittest.TestCase):
                 train.run(args)
                 full = torch.load(Path(args.out_dir) / "checkpoint.pt", weights_only=False)
                 result = json.loads((Path(args.out_dir) / "result.json").read_text())
+                test = evaluate_run(args.out_dir, data, device="cpu", dtype="float32")
+                self.assertEqual(test["test_tokens"], 46)
+                self.assertEqual(test["checkpoint"], "final")
+                if optimizer == "adam_s_dynamic":
+                    original = (data / "test.bin").read_bytes()
+                    # Alter a valid token: vocabulary checks alone cannot detect it.
+                    (data / "test.bin").write_bytes(original[:-2] + b"\x01\x00")
+                    with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                        evaluate_run(args.out_dir, data, device="cpu", dtype="float32")
+                    (data / "test.bin").write_bytes(original)
                 if reference_digest is None:
                     reference_digest = result["data_order_sha256"]
                 self.assertEqual(reference_digest, result["data_order_sha256"])
@@ -117,6 +131,12 @@ class PipelineTests(unittest.TestCase):
                     torch.testing.assert_close(full["model"][key], resumed["model"][key], rtol=0, atol=0)
                 self.assertEqual(full["order_digest"], resumed["order_digest"])
                 self.assertEqual(full["history"], resumed["history"])
+                if optimizer != "adam":
+                    for key, state in full["optimizer"]["state"].items():
+                        torch.testing.assert_close(state["s"], resumed["optimizer"]["state"][key]["s"],
+                                                   rtol=0, atol=0)
+                    logs = [json.loads(s) for s in (Path(args.out_dir) / "scales.jsonl").read_text().splitlines()]
+                    self.assertEqual([row["step"] for row in logs], [2, 4])
 
 
 if __name__ == "__main__":

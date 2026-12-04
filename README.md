@@ -1,12 +1,24 @@
 # AdamS_Lab
 
-GPT-2 small（124M），WikiText-103 **raw**，Adam / 固定初始化 RMS 的 Adam-S 四点对照。实现规格见 [TASK_SPEC](repro/TASK_SPEC.md)。
+WikiText-103 上的 GPT-2 small 对照：Adam、论文固定尺度 Adam-S、用户新增动态尺度 Adam-S。各试两档学习率，共六次独立训练。
 
-当前交付是实现与 CPU 验证；**尚无双 V100 正式训练结果，不能宣称复现论文优势**。
+当前交付是代码与本地正确性验证，**尚无正式 GPU 训练结果，不能宣称复现论文性能优势**。逐项核查与实现假设见 [paper_audit.md](repro/paper_audit.md)；旧 [TASK_SPEC](repro/TASK_SPEC.md) 仅供追溯。
 
-## Linux / 双 V100 环境
+## 三种优化器
 
-Python 3.11，2 × V100 32GB，普通用户；每卡一个独立进程，每个进程 batch=32，不使用 DDP、梯度累积、bf16、外部 FlashAttention。
+| CLI optimizer | s 规则 | 两档峰值 lr |
+| --- | --- | --- |
+| adam | 标准 Adam，不额外乘尺度 | 5e-5 / 1e-4 |
+| adam_s | 初始化 RMS，训练中固定 | 2.5e-3 / 5e-3 |
+| adam_s_dynamic | 用保存的 s 更新，更新后重算该张量 RMS 作为下一步 s | 2.5e-3 / 5e-3 |
+
+初始化时 bias 的 s 使用 --bias_scale（λ，默认 1）乘同模块 weight RMS；Algorithm 4 给了 λ 但未给实验值。固定版一直保留该值。动态版从第一次更新后，包含 bias 在内都用自身 RMS，不加下限；若精确为零则 s=0，可能冻结。动态版是用户新增扩展，不是论文 Adam-S。
+
+## Linux 环境
+
+Python 3.11，fp16 autocast + GradScaler，独立 GPU 进程，无 DDP、梯度累积或外部 flash-attn。以下 cu124 环境针对原 V100 服务器；新服务器需使用适配其 GPU/驱动的 wheel。只有实际设备为 SM70 时才要求 wheel 包含 sm_70，其他设备执行真实 CUDA kernel 检查。
+
+从仓库根目录执行，每条命令为单行：
 
 ```bash
 python3.11 -m venv .venv
@@ -14,53 +26,68 @@ source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
 python -m pip install -r repro/requirements.txt
-python -c 'import torch; print(torch.__version__, torch.cuda.get_arch_list()); assert "sm_70" in torch.cuda.get_arch_list(); assert torch.cuda.device_count() >= 2'
+python -c 'import torch; from repro.train import validate_cuda; validate_cuda(); print(torch.__version__, torch.version.cuda, torch.cuda.get_arch_list()); print([torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())])'
 python -m unittest discover -s repro -p 'test_*.py' -v
-python repro/prepare_wikitext103.py --out_dir data/wikitext103
-python repro/prepare_wikitext103.py --out_dir data/wikitext103 --check
-bash repro/run_grid.sh
 ```
 
-PyTorch 固定为提供 cu124 的 2.6.0；SM70 的实际 wheel 架构检查为强制步骤。训练使用默认 SDPA 后端与 fp16 autocast + GradScaler。首次运行 BPE/数据准备需要联网。`data/wikitext103/metadata.json` 记录来源、实际 token 数和 SHA256，训练再次校验。
-
-## 单独运行 / 续训
+## 数据与六组训练
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python repro/train.py \
-  --data_dir data/wikitext103 --out_dir runs/adam_lr5e-5 \
-  --optimizer adam --lr 5e-5 --max_iters 3150 --batch_size 32 \
-  --block_size 1024 --warmup_iters 63 --eval_interval 250 --seed 1337 --dtype float16
-# 同一命令追加 --resume 从最后的评估检查点继续；只加载自己信任的 checkpoint.pt。
-# 整个矩阵续训：RESUME=1 bash repro/run_grid.sh
+python repro/prepare_wikitext103.py --out_dir data/wikitext103
+python repro/prepare_wikitext103.py --out_dir data/wikitext103 --check
+python repro/inspect_init.py
+nohup bash repro/run_grid.sh > grid.log 2>&1 &
+```
+
+数据准备需要联网，生成 train.bin、val.bin、**test.bin** 与 metadata.json。原来只有 train/val 的目录需重新准备，使 metadata 含测试集指纹。二进制均为 little-endian uint16。选择 raw-v1 是实现约定，不能声称论文明确指定 raw；数据和输出应放在服务器持久挂载目录。
+
+GPU0 顺序跑两档 Adam，再跑动态版 2.5e-3；GPU1 顺序跑两档固定 Adam-S，再跑动态版 5e-3。完成后 GPU0 独立评估各组最终 checkpoint 的 test ppl，再汇总。单组失败不阻止其他点尝试，最终通过退出码报告失败。
+
+```bash
+tail -f grid.log
+tail -f runs/adam_lr5e-5.console.log
+```
+
+单卡入口示例；其他方法只替换 optimizer/lr/out_dir，保持相同预算：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python repro/train.py --data_dir data/wikitext103 --out_dir runs/adam_s_dynamic_lr5e-3 --optimizer adam_s_dynamic --lr 5e-3 --max_iters 3150 --batch_size 32 --block_size 1024 --warmup_iters 63 --eval_interval 250 --seed 1337 --dtype float16
+```
+
+同一命令追加 --resume 从最后评估检查点继续；整套矩阵续训、独立测试及汇总：
+
+```bash
+RESUME=1 bash repro/run_grid.sh
+CUDA_VISIBLE_DEVICES=0 python repro/evaluate_test.py --runs_dir runs --data_dir data/wikitext103
 python repro/analyze.py --runs_dir runs --out_dir repro/results
 ```
 
-GPU0 顺序跑 Adam @ 5e-5 / 1e-4，GPU1 顺序跑 Adam-S @ 2.5e-3 / 5e-3。各自的 console.log 保存完整初始化表与进度。一组失败后继续另一组，启动器最终以非零状态报告失败。
-
-每组目录保存 config.json、s_table.csv、metrics.jsonl、relative_updates.jsonl、checkpoint.pt 和 result.json。config 记录初始化、数据散列、模型配置与环境；checkpoint 包含模型、优化器固定 s、GradScaler、采样器与随机状态。续训保持原定总步数和 cosine 周期，拒绝改超参或数据。保存最近检查点，未保存的步数会重放。
-
-## 实验语义与限制
-
-- 随机初始化 GPT-2 small；线性/embedding std=0.02，24 个残差投影 std=0.02/√24，LayerNorm γ=1、β=0，weight tying。固定尺度按独立参数张量计算；bias 显式继承同模块 weight 的 s，包含 LayerNorm β。不会对 tied embedding 重复更新。
-- Adam 使用 torch.optim.Adam，双方 β=(0.9,0.999)、ε=1e-8、weight decay=0，无梯度裁剪。warmup=63 是规格的默认选择，并非声称论文给出了该值。
-- 每步 32768 tokens；固定 3150 步是**近似 token 预算**，实际 raw+BPE token 数不保证恰好 1 epoch。采样器按 seed 打乱不重叠的 1024-token 上下文块，每块目标右移一个 token；不足一批时进入下一轮，不丢 batch。实际处理量/数据量由日志和 metadata 可追溯。
-- 每 250 步及最后一步遍历整个 val.bin，按 token 加权计算 CE/ppl；验证无随机抽样，不消耗训练采样 RNG。比较**最终** val ppl，日志也保留中间最佳值。没有 test split 评估，不能把此处 val ppl 等同论文 test ppl。
-- 每 10 步记录 train loss、调度 lr、unscale 后的全局梯度 L2 范数及 AMP 跳步数；每 50 步测量真实参数差值。层级指标以该层所有独立参数的平方范数之和计算。分母是更新前参数范数；零范数参数记录 null，层级合并时仍纳入更新量。
-- 激活 checkpoint 和分块 loss projection 控制峰值显存；chunk 只切词表投影输入 token，每步仍一次 backward 和 optimizer step。数值/梯度等价性有 CPU 测试。V100 上实际显存和吞吐**尚未实测**，不可把实现完成当成硬件验收通过。
-- fp16 梯度溢出交给 GradScaler 跳步并显式记录；非有限 loss 中止并记录 diverged。四组总步数包含 AMP 跳步，报告中显示跳步数量供审视。
-- 汇总器仅在四组正式配置齐全、相同初始化/数据/采样顺序、相对更新采样完整且尺度比≥10时给差值判断。差值>0.5 是本任务的判据，单 seed 不能证明统计显著性。未运行项不填造出来的 ppl。
-
-## 本地检查
+仅加载自己信任的 checkpoint。新版本拒绝混用不一致的超参/数据与旧 checkpoint，建议使用新目录重新跑六组，避免混合不同代码版本：
 
 ```bash
-python -m unittest discover -s repro -p 'test_*.py' -v
-python repro/inspect_init.py
-python repro/analyze.py
-# 可选：四组 CLI 的小模型端到端检查（输出不进入正式结果目录）
-python repro/smoke_test.py
-python repro/analyze.py --runs_dir smoke/runs --out_dir smoke/results
+RUNS_DIR=runs_v2 RESULTS_DIR=repro/results_v2 bash repro/run_grid.sh
 ```
 
-测试涵盖 Adam 数值等价、尺度固定与配对、优化器状态恢复、初始化/因果遮罩、分块 CE 梯度、数据写入与采样、完整验证尾部，以及两种优化器中断后的逐参数精确续训。合成小模型 CPU 测试不构成语言建模结果。
+## 训练与判读
 
-参考：[PyTorch AMP](https://docs.pytorch.org/docs/2.6/notes/amp_examples.html)、[WikiText 数据源](https://huggingface.co/datasets/Salesforce/wikitext)、[nanoGPT 架构参考](https://github.com/karpathy/nanoGPT/blob/master/model.py)。本仓库实现未复制 nanoGPT 源文件。
+- GPT-2 small：124,439,808 独立参数，12 层/12 头/768 维，context=1024，vocab=50257，weight tying。随机初始化；普通权重 std=0.02，残差投影 std=0.02/√24；LayerNorm γ=1、β=0，dropout=0。
+- batch=32，3150 步，约 103,219,200 个 token 位置，不保证恰好一 epoch。seed=1337，相同初始权重/样本顺序；β=(0.9,0.999)，ε=1e-8；λ=1；weight decay=0，无梯度裁剪；warmup=63，cosine 降至峰值 10%。未公开项目均在 audit 中标为假设。
+- 激活重计算与分块词表投影降低显存；每步仍一次完整 batch 的 backward/optimizer step。梯度等价性通过 CPU 测试；正式 GPU 显存与吞吐未实测。
+- 每 250 步及最后一步遍历完整验证集；每 10 步记 loss/lr/unscale 后梯度范数/AMP 跳步；每 50 步记每张量和每层实际相对更新。尺度版额外记录下一步的各张量 s。
+- AMP 跳过更新时，动态 s 同样不变；步数包含跳步。断点保存 s、动态模式、moments、GradScaler、采样器和 RNG。
+- 训练只访问 train/val。测试入口始终评估最终 checkpoint；val/test 按 token 加权，覆盖尾部短块。按最终 val ppl 选每种优化器的 lr，再报告对应 test，不通过 test 调参。
+- 论文表 1 是 **test ppl**：Adam @ 5e-5 为 22.20，Adam-S @ 5e-3 为 18.78。报告另列这两个锚点。只有 val 不能声称复现论文 test 效果；单 seed 不构成统计显著性结论。
+
+各组保存 config.json、s_table.csv、metrics.jsonl、relative_updates.jsonl、尺度版 scales.jsonl、checkpoint.pt、result.json。测试保存 test_result.json，含数据指纹与训练结果指纹；汇总拒绝过期或测试集不一致的数据。summary.md/rel_update.png 中缺失与合成数据运行均明确标记。
+
+## CPU 端到端检查
+
+这些输出不进入正式结果；重复跑 smoke_test 时选新 root：
+
+```bash
+python repro/smoke_test.py --root smoke/v2
+python repro/evaluate_test.py --runs_dir smoke/v2/runs --data_dir smoke/v2/data --device cpu --dtype float32
+python repro/analyze.py --runs_dir smoke/v2/runs --out_dir smoke/v2/results
+```
+
+参考：[PyTorch AMP](https://docs.pytorch.org/docs/2.6/notes/amp_examples.html)、[WikiText](https://huggingface.co/datasets/Salesforce/wikitext)、[nanoGPT 架构参考](https://github.com/karpathy/nanoGPT/blob/master/model.py)。未复制 nanoGPT 源文件。

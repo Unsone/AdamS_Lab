@@ -1,4 +1,4 @@
-"""Exercise the four CLI runs with tiny synthetic data, never formal evidence."""
+"""Exercise all six CLI runs with synthetic data, never formal evidence."""
 import argparse
 import subprocess
 import sys
@@ -18,7 +18,7 @@ if __name__ == "__main__":
     args = ap.parse_args()
     data = args.root / "data"
     data.mkdir(parents=True, exist_ok=True)
-    for split, count in (("train", 521), ("val", 149)):
+    for split, count in (("train", 521), ("val", 149), ("test", 133)):
         (np.arange(count) % 79).astype("<u2").tofile(data / f"{split}.bin")
     for name, optimizer, lr in GRID:
         subprocess.run([sys.executable, str(Path(__file__).with_name("train.py")),

@@ -90,6 +90,25 @@ def amp_context(device, dtype):
     return torch.autocast("cuda", dtype=torch.float16) if dtype == "float16" else nullcontext()
 
 
+def validate_cuda():
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA unavailable")
+    if torch.cuda.get_device_capability() == (7, 0) and "sm_70" not in torch.cuda.get_arch_list():
+        raise RuntimeError("torch wheel lacks sm_70 required by this V100")
+    # New servers may use a different GPU; verify an actual kernel rather than
+    # demanding that every wheel contain the previous server's architecture.
+    torch.ones(1, device="cuda").add_(1)
+    torch.cuda.synchronize()
+
+
+def make_optimizer(model, args):
+    if args.optimizer == "adam":
+        return torch.optim.Adam(model.parameters(), lr=args.lr, betas=(0.9, 0.999),
+                                eps=1e-8, weight_decay=0)
+    return AdamS(model.named_parameters(), lr=args.lr, bias_scale=args.bias_scale,
+                 dynamic_scale=args.optimizer == "adam_s_dynamic")
+
+
 @torch.no_grad()
 def evaluate(model, data, batch_size, block_size, device, dtype):
     """All validation next-token targets once, including the final short block."""
@@ -141,7 +160,9 @@ def parse_args():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data_dir", default="data/wikitext103")
     ap.add_argument("--out_dir", default="runs/adam_lr5e-5")
-    ap.add_argument("--optimizer", choices=["adam", "adam_s"], default="adam")
+    ap.add_argument("--optimizer", choices=["adam", "adam_s", "adam_s_dynamic"], default="adam")
+    ap.add_argument("--bias_scale", type=float, default=1.0,
+                    help="Algorithm 4 bias multiplier lambda; paper does not specify its value")
     ap.add_argument("--lr", type=float, default=5e-5)
     ap.add_argument("--max_iters", type=int, default=3150)
     ap.add_argument("--batch_size", type=int, default=32)
@@ -169,15 +190,14 @@ def parse_args():
         ap.error("warmup_iters must be in [0, max_iters)")
     if args.device == "cpu" and args.dtype != "float32":
         ap.error("CPU smoke tests require --dtype float32")
+    if args.bias_scale <= 0:
+        ap.error("bias_scale must be positive")
     return args
 
 
 def run(args):
     if args.device == "cuda":
-        if not torch.cuda.is_available():
-            raise RuntimeError("CUDA unavailable; formal training requires V100 GPUs")
-        if "sm_70" not in torch.cuda.get_arch_list():
-            raise RuntimeError("torch wheel lacks sm_70; install the cu124 wheel")
+        validate_cuda()
     torch.set_num_threads(min(4, os.cpu_count() or 1))
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -192,14 +212,12 @@ def run(args):
                        activation_checkpointing=not args.no_activation_checkpointing,
                        loss_chunk_size=args.loss_chunk_size)
     model = GPT(config).to(args.device)
-    rows = tensor_scales(model.named_parameters())
+    rows = tensor_scales(model.named_parameters(), bias_scale=args.bias_scale)
     init_hash = hashlib.sha256()
     for name, p in model.named_parameters():
         init_hash.update(name.encode())
         init_hash.update(p.detach().cpu().numpy().tobytes())
-    optimizer = (AdamS(model.named_parameters(), lr=args.lr) if args.optimizer == "adam_s"
-                 else torch.optim.Adam(model.parameters(), lr=args.lr,
-                                       betas=(0.9, 0.999), eps=1e-8, weight_decay=0))
+    optimizer = make_optimizer(model, args)
     scaler = torch.amp.GradScaler("cuda", enabled=args.dtype == "float16")
     data_dir, out = Path(args.data_dir), Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -221,6 +239,9 @@ def run(args):
     configuration = dict(args=vars(args), model=asdict(config), data_sha256=hashes,
                          data_tokens={k: len(v) for k, v in data.items()},
                          data_provenance=provenance, init_sha256=init_hash.hexdigest(),
+                         scale_mode={"adam": "none", "adam_s": "fixed_initial_rms",
+                                     "adam_s_dynamic": "post_step_tensor_rms"}[args.optimizer],
+                         protocol_version=2,
                          environment=dict(torch=torch.__version__, python=platform.python_version(),
                                           gpu=torch.cuda.get_device_name() if args.device == "cuda" else "CPU"))
     start, elapsed, skipped, last_loss = 0, 0.0, 0, None
@@ -249,7 +270,7 @@ def run(args):
         history, last_loss = saved["history"], saved["last_loss"]
         order_digest = saved["order_digest"]
         # Discard logs newer than the last durable checkpoint before replay.
-        for filename in ("metrics.jsonl", "relative_updates.jsonl"):
+        for filename in ("metrics.jsonl", "relative_updates.jsonl", "scales.jsonl"):
             path = out / filename
             if path.exists():
                 entries = [json.loads(s) for s in path.read_text().splitlines()]
@@ -292,6 +313,10 @@ def run(args):
                 append_json(out / "relative_updates.jsonl",
                             dict(step=step, skipped=did_skip, **relative_updates(model, before)))
                 del before
+                if isinstance(optimizer, AdamS):
+                    append_json(out / "scales.jsonl", dict(step=step, for_next_step=True,
+                        mode=configuration["scale_mode"],
+                        tensors={n: float(optimizer.state[p]["s"]) for n, p in model.named_parameters()}))
             if step % args.log_interval == 0 or step == args.max_iters:
                 metric = dict(step=step, train_loss=last_loss, lr=lr,
                               grad_norm=grad_norm if math.isfinite(grad_norm) else None,

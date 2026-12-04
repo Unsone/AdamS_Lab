@@ -11,3 +11,5 @@ test-output.txt
 init-output.txt
 .uv-cache/
 smoke-output.txt
+tmp/
+AdamS_Lab.zip

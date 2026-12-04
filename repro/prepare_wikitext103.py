@@ -53,17 +53,18 @@ def main():
         from datasets import load_dataset
         meta = dict(dataset="Salesforce/wikitext", config="wikitext-103-raw-v1",
                     tokenizer="gpt2", vocab_size=enc.n_vocab, dtype="<u2", splits={})
-        for source, target in (("train", "train"), ("validation", "val")):
+        for source, target in (("train", "train"), ("validation", "val"), ("test", "test")):
             rows = load_dataset(meta["dataset"], meta["config"], split=source, streaming=True)
             meta["splits"][target] = write_rows(rows, out / f"{target}.bin", enc)
             print(target, meta["splits"][target], flush=True)
         (out / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
-    for split in ("train", "val"):
+    for split in ("train", "val", "test"):
         path = out / f"{split}.bin"
         data = np.memmap(path, dtype="<u2", mode="r")
         if len(data) == 0 or int(data.max()) >= enc.n_vocab:
             raise ValueError(f"invalid {split} tokens")
         print(split, len(data), "tokens", sha256(path), repr(enc.decode(data[:120].tolist())))
+        data._mmap.close()
 
 
 if __name__ == "__main__":

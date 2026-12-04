@@ -19,10 +19,12 @@ try:
     from .adam_s import AdamS, tensor_scales
     from .model import GPT, GPTConfig
     from .prepare_wikitext103 import sha256
+    from .diagnostics import select_names, step_statistics
 except ImportError:
     from adam_s import AdamS, tensor_scales
     from model import GPT, GPTConfig
     from prepare_wikitext103 import sha256
+    from diagnostics import select_names, step_statistics
 
 
 def write_json(path, value):
@@ -171,6 +173,11 @@ def parse_args():
     ap.add_argument("--eval_interval", type=int, default=250)
     ap.add_argument("--log_interval", type=int, default=10)
     ap.add_argument("--update_interval", type=int, default=50)
+    ap.add_argument("--tensor_stats_interval", type=int, default=0,
+                    help="per-tensor weight/gradient/update statistics every N steps; 0 disables")
+    ap.add_argument("--tensor_stats_count", type=int, default=16,
+                    help="random tensor sample size; 0 records all tensors")
+    ap.add_argument("--tensor_stats_seed", type=int, default=2026)
     ap.add_argument("--seed", type=int, default=1337)
     ap.add_argument("--dtype", choices=["float16", "float32"], default="float16")
     ap.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
@@ -192,6 +199,10 @@ def parse_args():
         ap.error("CPU smoke tests require --dtype float32")
     if args.bias_scale <= 0:
         ap.error("bias_scale must be positive")
+    if args.tensor_stats_interval < 0:
+        ap.error("tensor_stats_interval must be nonnegative")
+    if args.tensor_stats_count < 0:
+        ap.error("tensor_stats_count must be nonnegative")
     return args
 
 
@@ -212,6 +223,7 @@ def run(args):
                        activation_checkpointing=not args.no_activation_checkpointing,
                        loss_chunk_size=args.loss_chunk_size)
     model = GPT(config).to(args.device)
+    selected_names = select_names(dict(model.named_parameters()), args.tensor_stats_count, args.tensor_stats_seed)
     rows = tensor_scales(model.named_parameters(), bias_scale=args.bias_scale)
     init_hash = hashlib.sha256()
     for name, p in model.named_parameters():
@@ -250,6 +262,9 @@ def run(args):
     if args.resume:
         previous = json.loads((out / "config.json").read_text(encoding="utf-8"))
         old_args, new_args = previous["args"].copy(), vars(args).copy()
+        old_args.setdefault("tensor_stats_interval", 0)
+        old_args.setdefault("tensor_stats_count", 16)
+        old_args.setdefault("tensor_stats_seed", 2026)
         for key in ("resume", "data_dir", "out_dir"):
             old_args.pop(key, None)
             new_args.pop(key, None)
@@ -270,7 +285,7 @@ def run(args):
         history, last_loss = saved["history"], saved["last_loss"]
         order_digest = saved["order_digest"]
         # Discard logs newer than the last durable checkpoint before replay.
-        for filename in ("metrics.jsonl", "relative_updates.jsonl", "scales.jsonl"):
+        for filename in ("metrics.jsonl", "relative_updates.jsonl", "scales.jsonl", "tensor_stats.jsonl"):
             path = out / filename
             if path.exists():
                 entries = [json.loads(s) for s in path.read_text().splitlines()]
@@ -279,6 +294,11 @@ def run(args):
     else:
         write_json(out / "config.json", configuration)
         write_scales(out / "s_table.csv", rows)
+        if args.tensor_stats_interval:
+            params = dict(model.named_parameters())
+            write_json(out / "tensor_selection.json", dict(seed=args.tensor_stats_seed,
+                names=selected_names, shapes={n: list(params[n].shape) for n in selected_names},
+                note="One fixed random subset shared across runs; does not use training RNG."))
     write_json(out / "result.json", dict(status="running", step=start))
     clock_start = time.perf_counter()
     try:
@@ -303,20 +323,27 @@ def run(args):
             if args.dtype == "float32" and not math.isfinite(grad_norm):
                 raise FloatingPointError("nonfinite fp32 gradients")
             sample = step % args.update_interval == 0
-            before = {n: p.detach().clone() for n, p in model.named_parameters()} if sample else None
+            detailed = args.tensor_stats_interval > 0 and step % args.tensor_stats_interval == 0
+            before = {n: p.detach().clone() for n, p in model.named_parameters()
+                      if sample or (detailed and n in selected_names)}
+            scales_before = ({n: optimizer.state[p]["s"].clone() for n, p in model.named_parameters() if n in selected_names}
+                             if detailed and isinstance(optimizer, AdamS) else None)
             old_scale = scaler.get_scale()
             scaler.step(optimizer)
             scaler.update()
             did_skip = scaler.get_scale() < old_scale
             skipped += int(did_skip)
+            if detailed:
+                append_json(out / "tensor_stats.jsonl", step_statistics(
+                    model, before, optimizer, scales_before, step, lr, did_skip, selected_names))
             if sample:
                 append_json(out / "relative_updates.jsonl",
                             dict(step=step, skipped=did_skip, **relative_updates(model, before)))
-                del before
                 if isinstance(optimizer, AdamS):
                     append_json(out / "scales.jsonl", dict(step=step, for_next_step=True,
                         mode=configuration["scale_mode"],
                         tensors={n: float(optimizer.state[p]["s"]) for n, p in model.named_parameters()}))
+            del before, scales_before
             if step % args.log_interval == 0 or step == args.max_iters:
                 metric = dict(step=step, train_loss=last_loss, lr=lr,
                               grad_norm=grad_norm if math.isfinite(grad_norm) else None,

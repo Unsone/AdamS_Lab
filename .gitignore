@@ -13,3 +13,6 @@ init-output.txt
 smoke-output.txt
 tmp/
 AdamS_Lab.zip
+exports/
+runs_traced/
+repro/results_traced/

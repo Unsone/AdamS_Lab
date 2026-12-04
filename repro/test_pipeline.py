@@ -113,6 +113,9 @@ class PipelineTests(unittest.TestCase):
                     reference_digest = result["data_order_sha256"]
                 self.assertEqual(reference_digest, result["data_order_sha256"])
                 args.out_dir = str(root / (optimizer + "_resumed"))
+                # Instrumented replay must match an uninstrumented trajectory.
+                args.tensor_stats_interval = 1
+                args.tensor_stats_count = 3
                 actual_evaluate = train.evaluate
                 calls = 0
                 def interrupt(*a, **kw):
@@ -131,6 +134,11 @@ class PipelineTests(unittest.TestCase):
                     torch.testing.assert_close(full["model"][key], resumed["model"][key], rtol=0, atol=0)
                 self.assertEqual(full["order_digest"], resumed["order_digest"])
                 self.assertEqual(full["history"], resumed["history"])
+                records = [json.loads(s) for s in (Path(args.out_dir) / "tensor_stats.jsonl").read_text().splitlines()]
+                self.assertEqual([r["step"] for r in records], [1, 2, 3, 4])
+                self.assertTrue(all(len(r["tensors"]) == 3 for r in records))
+                saved_selection = json.loads((Path(args.out_dir) / "tensor_selection.json").read_text())
+                self.assertEqual(set(saved_selection["names"]), set(records[-1]["tensors"]))
                 if optimizer != "adam":
                     for key, state in full["optimizer"]["state"].items():
                         torch.testing.assert_close(state["s"], resumed["optimizer"]["state"][key]["s"],

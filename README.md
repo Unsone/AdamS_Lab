@@ -2,7 +2,9 @@
 
 WikiText-103 上的 GPT-2 small 对照：Adam、论文固定尺度 Adam-S、用户新增动态尺度 Adam-S。各试两档学习率，共六次独立训练。
 
-当前交付是代码与本地正确性验证，**尚无正式 GPU 训练结果，不能宣称复现论文性能优势**。逐项核查与实现假设见 [paper_audit.md](repro/paper_audit.md)；旧 [TASK_SPEC](repro/TASK_SPEC.md) 仅供追溯。
+仓库内 repro/results 为本地待运行示例；实际 GPU 实验数据以服务器 runs 目录和其生成的报告为准，不能把代码通过测试当作复现性能优势。逐项核查与实现假设见 [paper_audit.md](repro/paper_audit.md)；旧 [TASK_SPEC](repro/TASK_SPEC.md) 仅供追溯。
+
+逐张量、逐更新步的权重/梯度/更新范数记录与压缩导出见 [diagnostics_guide.md](repro/diagnostics_guide.md)。默认关闭；开启后默认以独立种子随机抽 16 个张量，六组共用同一名单。本次已完成的旧日志不能补出未记录的历史。
 
 ## 三种优化器
 

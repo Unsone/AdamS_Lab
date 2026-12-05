@@ -94,6 +94,36 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(final["step"], 4)
             self.assertTrue(any(not torch.equal(best["model"][k], final["model"][k]) for k in best["model"]))
 
+    def test_compact_screen_matches_training_and_low_disk_preserves_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for split in ("train", "val"):
+                (np.arange(73) % 31).astype("<u2").tofile(root / f"{split}.bin")
+
+            def args_for(name, *extra):
+                with patch("sys.argv", ["train", "--data_dir", str(root), "--out_dir", str(root / name),
+                        "--device", "cpu", "--dtype", "float32", "--max_iters", "4", "--warmup_iters", "1",
+                        "--eval_interval", "2", "--batch_size", "2", "--block_size", "8", "--n_layer", "1",
+                        "--n_head", "2", "--n_embd", "16", "--vocab_size", "31", *extra]):
+                    return train.parse_args()
+
+            train.run(args_for("normal"))
+            train.run(args_for("compact", "--no_best_model"))
+            normal = torch.load(root / "normal/checkpoint.pt", weights_only=False)
+            compact = torch.load(root / "compact/checkpoint.pt", weights_only=False)
+            for name in normal["model"]:
+                torch.testing.assert_close(normal["model"][name], compact["model"][name], rtol=0, atol=0)
+            self.assertEqual(normal["history"], compact["history"])
+            self.assertFalse((root / "compact/best_model.pt").exists())
+            enough = argparse.Namespace(free=100 * 1024**3)
+            empty = argparse.Namespace(free=0)
+            with patch("repro.train.shutil.disk_usage", side_effect=[enough, empty]):
+                with self.assertRaisesRegex(OSError, "disk reserve"):
+                    train.run(args_for("low_disk", "--min_free_gb", "10"))
+            saved = torch.load(root / "low_disk/checkpoint.pt", weights_only=False)
+            self.assertEqual(saved["step"], 2)
+            self.assertEqual(json.loads((root / "low_disk/result.json").read_text())["status"], "failed")
+
     def test_interrupted_resume_and_test_evaluation_for_all_three_optimizers(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

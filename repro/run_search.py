@@ -1,6 +1,6 @@
 """Two-GPU staged learning-rate search; validation selects, test only follows.
 
-Default: 18 x 3150-step screening runs, then 6 fresh x 6300-step long runs.
+Refined default: 36 x 6300-step search runs, then 6 fresh x 9450-step long runs.
 Every optimizer receives the same candidate count, top-k and training budgets.
 """
 import argparse
@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import queue
 import signal
+import shutil
 import subprocess
 import sys
 import threading
@@ -18,6 +19,15 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = Path(__file__).resolve().parent.parent
 OPTIMIZERS = ("adam", "adam_s", "adam_s_dynamic")
+PRESETS = {
+    "coarse": dict(out_dir="runs_overnight", screen_iters=3150, long_iters=6300,
+        adam_lrs="5e-5,1e-4,2e-4,4e-4,8e-4,1.6e-3", scaled_lrs="2.5e-3,5e-3,1e-2,2e-2,4e-2,8e-2",
+        storage_policy="keep"),
+    "refined": dict(out_dir="runs_refined", screen_iters=6300, long_iters=9450,
+        adam_lrs="1e-4,1.5e-4,2e-4,2.5e-4,3e-4,4e-4,5e-4,6e-4,7e-4,8e-4,1e-3,1.2e-3",
+        scaled_lrs="1e-2,1.5e-2,2e-2,2.5e-2,3e-2,3.5e-2,4e-2,4.5e-2,5e-2,5.5e-2,6e-2,7e-2",
+        storage_policy="compact"),
+}
 
 
 def read_json(path):
@@ -79,6 +89,10 @@ def training_command(args, job):
     if args.tiny:
         command += ["--n_layer", "1", "--n_head", "2", "--n_embd", "16", "--vocab_size", "31",
                     "--batch_size", "2", "--block_size", "8", "--loss_chunk_size", "5", "--update_interval", "2"]
+    compact = getattr(args, "storage_policy", "keep") == "compact"
+    if compact and job["stage"] == "screen":
+        command.append("--no_best_model")
+    command += ["--min_free_gb", str(getattr(args, "min_free_gb", 0))]
     if args.resume and (directory / "checkpoint.pt").exists():
         command.append("--resume")
     return command
@@ -123,6 +137,7 @@ class Workers:
                 except queue.Empty:
                     return
                 if self.args.resume and eligible(job, self.args.out_dir):
+                    self.compact(job)
                     print("SKIP completed", job["stage"], job["name"], flush=True)
                     continue
                 directory = self.args.out_dir / job["stage"] / job["name"]
@@ -133,9 +148,13 @@ class Workers:
                     print("NO CHECKPOINT; preserved failed run:", directory, flush=True)
                     continue
                 print("START", job["stage"], job["name"], "GPU", gpu, flush=True)
+                if shutil.disk_usage(self.args.out_dir).free < self.args.min_free_gb * 1024**3:
+                    raise OSError("insufficient free disk space; no new job started")
                 ok = self.launch(training_command(self.args, job), gpu,
                                  directory.parent / (job["name"] + ".console.log"))
                 print("END", job["stage"], job["name"], "ok" if ok else "failed", flush=True)
+                if ok and eligible(job, self.args.out_dir):
+                    self.compact(job)
 
         with ThreadPoolExecutor(max_workers=len(self.args.gpus)) as pool:
             futures = [pool.submit(lane, gpu) for gpu in self.args.gpus]
@@ -144,16 +163,30 @@ class Workers:
         if self.stopped.is_set():
             raise InterruptedError("search interrupted; restart with --resume")
 
+    def compact(self, job):
+        if self.args.storage_policy != "compact":
+            return
+        try:
+            from .prune_runs import discard_completed_weights
+        except ImportError:
+            from prune_runs import discard_completed_weights
+        discard_completed_weights(self.args.out_dir / job["stage"] / job["name"],
+                                  keep_best=job["stage"] == "long")
+
 
 def parse_args():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out_dir", type=Path, default=Path("runs_overnight"))
+    ap.add_argument("--preset", choices=list(PRESETS), default="refined")
+    ap.add_argument("--out_dir", type=Path)
     ap.add_argument("--data_dir", type=Path, default=Path("data/wikitext103"))
-    ap.add_argument("--gpus", default="1,2", help="physical GPU indices or UUIDs, comma separated")
-    ap.add_argument("--adam_lrs", default="5e-5,1e-4,2e-4,4e-4,8e-4,1.6e-3")
-    ap.add_argument("--scaled_lrs", default="2.5e-3,5e-3,1e-2,2e-2,4e-2,8e-2")
-    ap.add_argument("--screen_iters", type=int, default=3150)
-    ap.add_argument("--long_iters", type=int, default=6300)
+    ap.add_argument("--gpus", default="0,2", help="physical GPU indices or UUIDs, comma separated")
+    ap.add_argument("--adam_lrs")
+    ap.add_argument("--scaled_lrs")
+    ap.add_argument("--screen_iters", type=int)
+    ap.add_argument("--long_iters", type=int)
+    ap.add_argument("--storage_policy", choices=["compact", "keep"])
+    ap.add_argument("--min_free_gb", type=float, default=10,
+                    help="refuse new jobs / checkpoint writes below this free-space reserve")
     ap.add_argument("--top_k", type=int, default=2)
     ap.add_argument("--warmup_fraction", type=float, default=.02)
     ap.add_argument("--eval_interval", type=int, default=500)
@@ -168,6 +201,9 @@ def parse_args():
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--report_only", action="store_true")
     args = ap.parse_args()
+    for key, value in PRESETS[args.preset].items():
+        if getattr(args, key) is None:
+            setattr(args, key, Path(value) if key == "out_dir" else value)
     args.out_dir, args.data_dir = args.out_dir.resolve(), args.data_dir.resolve()
     args.gpus = [s.strip() for s in args.gpus.split(",") if s.strip()]
     args.adam_lrs = [float(s) for s in args.adam_lrs.split(",")]
@@ -181,6 +217,8 @@ def parse_args():
             or args.long_iters < args.screen_iters
             or not 0 < args.warmup_fraction < 1 or min(args.stats_interval, args.stats_count) < 0):
         ap.error("invalid GPU list, search ranges, budgets or diagnostic settings")
+    if not math.isfinite(args.min_free_gb) or args.min_free_gb < 0:
+        ap.error("min_free_gb must be finite and nonnegative")
     if args.device == "cpu" and not args.tiny and not (args.status or args.report_only):
         ap.error("CPU execution is only supported for --tiny pipeline checks")
     return args
@@ -218,7 +256,7 @@ def main(args):
         create_report(args.out_dir)
         return
     settings = vars(args).copy()
-    for key in ("resume", "status", "report_only", "gpus", "python"):
+    for key in ("resume", "status", "report_only", "gpus", "python", "preset"):
         settings.pop(key)
     settings = json.loads(json.dumps(settings, default=str))
     hashes = {split: file_hash(args.data_dir / f"{split}.bin") for split in ("train", "val", "test")}
@@ -227,6 +265,9 @@ def main(args):
     args.out_dir.mkdir(parents=True, exist_ok=True)
     previous = read_json(args.out_dir / "manifest.json")
     if previous:
+        # New storage controls do not change the historical coarse protocol.
+        previous["settings"].setdefault("storage_policy", "keep")
+        previous["settings"].setdefault("min_free_gb", 10)
         if not args.resume or previous != manifest:
             raise ValueError("search exists or settings/data changed; use the same settings with --resume, or a new out_dir")
     else:

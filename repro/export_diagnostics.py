@@ -81,7 +81,7 @@ def export(runs_dir, out_dir, results_dir=None, tensor_count=16, tensor_seed=202
             if not run.is_dir() or not (run / "config.json").exists():
                 continue
             for path in sorted(run.iterdir()):
-                if path.name in ("config.json", "result.json", "test_result.json", "test_best_result.json", "metrics.jsonl", "tensor_selection.json", "s_table.csv"):
+                if path.name in ("config.json", "result.json", "test_result.json", "test_best_result.json", "metrics.jsonl", "tensor_selection.json", "s_table.csv", "storage_cleanup.json"):
                     bundle.add(path, arcname=f"runs/{run.name}/{path.name}")
             selected = set(counts[run.name]["selected_names"])
             scale_records = [dict(record, tensors={n: s for n, s in record["tensors"].items() if n in selected})

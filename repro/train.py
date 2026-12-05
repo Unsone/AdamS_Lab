@@ -7,6 +7,7 @@ import math
 import os
 import platform
 import random
+import shutil
 import time
 from contextlib import nullcontext
 from dataclasses import asdict
@@ -188,6 +189,9 @@ def parse_args():
     ap.add_argument("--vocab_size", type=int, default=50257)
     ap.add_argument("--loss_chunk_size", type=int, default=1024)
     ap.add_argument("--no_activation_checkpointing", action="store_true")
+    ap.add_argument("--no_best_model", action="store_true",
+                    help="record best validation metrics without retaining inference weights (search screening)")
+    ap.add_argument("--min_free_gb", type=float, default=0)
     args = ap.parse_args()
     for key in ("max_iters", "batch_size", "block_size", "eval_interval", "log_interval",
                 "update_interval", "n_layer", "n_head", "n_embd", "vocab_size", "loss_chunk_size"):
@@ -203,6 +207,8 @@ def parse_args():
         ap.error("tensor_stats_interval must be nonnegative")
     if args.tensor_stats_count < 0:
         ap.error("tensor_stats_count must be nonnegative")
+    if not math.isfinite(args.min_free_gb) or args.min_free_gb < 0:
+        ap.error("min_free_gb must be finite and nonnegative")
     return args
 
 
@@ -265,6 +271,8 @@ def run(args):
         old_args.setdefault("tensor_stats_interval", 0)
         old_args.setdefault("tensor_stats_count", 16)
         old_args.setdefault("tensor_stats_seed", 2026)
+        old_args.setdefault("no_best_model", False)
+        old_args.setdefault("min_free_gb", args.min_free_gb)
         for key in ("resume", "data_dir", "out_dir"):
             old_args.pop(key, None)
             new_args.pop(key, None)
@@ -356,7 +364,15 @@ def run(args):
                                                    args.block_size, args.device, args.dtype))
                 history.append(result)
                 best_eval = min(history, key=lambda r: r["val_loss"])
-                if result is best_eval:
+                # Reserve enough room for new temporary checkpoint files before
+                # replacing old ones. Existing resume files remain intact.
+                required = args.min_free_gb * 1024**3
+                if required:
+                    parameter_bytes = sum(p.numel() * p.element_size() for p in model.parameters())
+                    required += 4 * parameter_bytes
+                    if shutil.disk_usage(out).free < required:
+                        raise OSError("insufficient disk reserve for checkpoint; previous checkpoint retained")
+                if result is best_eval and not args.no_best_model:
                     # Inference-only checkpoint; keep the latest full optimizer
                     # checkpoint separately for exact training resumption.
                     torch.save(dict(model=model.state_dict(), step=step, evaluation=result,

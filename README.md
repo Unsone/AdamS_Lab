@@ -1,12 +1,12 @@
 # AdamS_Lab
 
-WikiText-103 上的 GPT-2 small 对照：Adam、论文固定尺度 Adam-S、用户新增动态尺度 Adam-S。各试两档学习率，共六次独立训练。
+WikiText-103 上的 GPT-2 small 对照：Adam、论文固定尺度 Adam-S、用户新增动态尺度 Adam-S。支持分阶段学习率搜索，保留最初六组训练协议供追溯。
 
 仓库内 repro/results 为本地待运行示例；实际 GPU 实验数据以服务器 runs 目录和其生成的报告为准，不能把代码通过测试当作复现性能优势。逐项核查与实现假设见 [paper_audit.md](repro/paper_audit.md)；旧 [TASK_SPEC](repro/TASK_SPEC.md) 仅供追溯。
 
 逐张量、逐更新步的权重/梯度/更新范数记录与压缩导出见 [diagnostics_guide.md](repro/diagnostics_guide.md)。默认关闭；开启后默认以独立种子随机抽 16 个张量，六组共用同一名单。本次已完成的旧日志不能补出未记录的历史。
 
-**较广学习率搜索与两倍预算长训练**：新增 [search_guide.md](repro/search_guide.md) 和 run_search.py。默认三种优化器各 6 档、3150 步短搜索，再各选前 2 档从头训练 6300 步；共 24 次运行，测试只评估长训练按验证集选定的三种模型。原 run_grid.sh 仍保留六组旧协议。
+**细化学习率搜索与 9450 步训练**：见 [search_guide.md](repro/search_guide.md) 和 run_search.py。默认三种优化器各 12 档、每档 6300 步搜索，再各选前 2 档从头训练 9450 步，共 42 次运行。默认使用物理 0/2 号卡；测试只评估长训练按验证集选定的三个模型。已完成任务自动释放完整训练断点，六组长训练保留最佳模型和抽样统计；正常运行预计约 10–15 GB，并检查磁盘余量。指南提供保留总结的旧实验清理指令。旧两阶段方案需 --preset coarse，原 run_grid.sh 仍保留六组旧协议。
 
 ## 三种优化器
 

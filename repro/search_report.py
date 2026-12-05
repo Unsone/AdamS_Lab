@@ -54,6 +54,8 @@ def create_report(root):
              "每次 warmup=总步数的 2%（默认），cosine 周期与该次总步数一致，最低为峰值 10%。具体值见 manifest.json。",
              "长训练在相同预算下记录最终 val 和最佳 val；先按最佳 val 选择 lr/checkpoint，再只评估三种方法的所选模型 test ppl。",
              "学习率搜索和训练预算均有限，所选配置只是本次范围内的最佳观测，不代表全局最优或已经收敛。单 seed 无统计显著性保证。", ""]
+    if settings.get("storage_policy") == "compact":
+        lines += ["节省存储：已完成搜索不保留模型；长训练仅保留 best_model.pt 与抽样统计。完整训练断点在任务完成后自动释放。", ""]
     if settings["tiny"] or settings["device"] != "cuda":
         lines += ["**合成小模型/CPU 流程检查，不能作为正式语言建模实验结果。**", ""]
     lines += ["| 阶段 | run | lr | 状态 | 完成步数 | 最终 val ppl | 最佳 val ppl | 最佳步数 | 训练耗时(s) | AMP跳步 |",

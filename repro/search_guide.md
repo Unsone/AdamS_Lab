@@ -1,75 +1,87 @@
-# 两阶段学习率搜索（双 A100）
+# 细化学习率搜索与 9450 步训练（双 A100）
 
-目标：让 Adam、固定 Adam-S、动态 Adam-S 各自在更合适的学习率和较长训练预算下比较。旧六组结果与旧启动器保留；本流程使用全新的 runs_overnight 目录。不存在通过有限搜索证明全局最优 lr 或保证收敛的承诺。
+本轮根据上一轮结果细化候选点，同时延长筛选训练，减少短预算排名变化的影响。默认输出到全新的 runs_refined，不混用 runs_overnight 的旧结果。
 
-## 默认方案
+## 默认 refined 方案
 
 | 阶段 | 每种方法候选数 | 每次步数 | 总次数 | 选择方式 |
 | --- | --- | --- | --- | --- |
-| screen | 6 | 3150 | 18 | 完整预算结束后按最佳验证 ppl 排序 |
-| long | 短搜索前 2 档 | 6300 | 6 | 从头重新训练，再按最佳验证 ppl 选最终 lr/checkpoint |
-| test | 长训练选出的 1 个模型 | 推理 | 3 | 只评估已选定模型，test 不参与搜索 |
+| screen | 12 | 6300 | 36 | 完整预算结束后按最佳验证 ppl 排序 |
+| long | 搜索前 2 档 | 9450 | 6 | 从头训练，再按最佳验证 ppl 选择 lr/checkpoint |
+| test | 每种方法的最终所选模型 | 推理 | 3 | test 不参与选择 |
 
-学习率网格：
+- Adam 学习率：1e-4、1.5e-4、2e-4、2.5e-4、3e-4、4e-4、5e-4、6e-4、7e-4、8e-4、1e-3、1.2e-3。
+- 固定/动态 Adam-S 学习率：0.01、0.015、0.02、0.025、0.03、0.035、0.04、0.045、0.05、0.055、0.06、0.07。
 
-- Adam：5e-5、1e-4、2e-4、4e-4、8e-4、1.6e-3。
-- 固定/动态 Adam-S：2.5e-3、5e-3、1e-2、2e-2、4e-2、8e-2。
+三种方法获得相同候选数、筛选名额和预算。长训练 warmup=189，搜索 warmup=126，均占 2%；各次 cosine 周期按自己的总步数降至峰值的 10%。所有长训练从相同随机初始化出发。模型、batch=32、context=1024、seed=1337、fp16、β/ε、weight decay=0 等沿用原设置。
 
-三个优化器获得相同档数、筛选数量及各阶段预算。较高端点可能不稳定，失败会记录并继续尝试其他点；若某方法短训练完成不足 top_k 档，则停止进入长训练，避免静默缩减其候选预算。长训练中有失败候选时报告仍列出，可在有完整长训练结果的方法中选择，但不能把失败隐去。
+9450 步处理 309,657,600 个 token 位置，约为当前训练集的 2.63 倍。增加步数不保证收敛，有限网格也不能证明全局最优学习率。报告仍会检查最优点是否在网格边界，以及长训练末期验证损失是否继续下降。筛选未进前二的学习率也可能在更长预算下反超。
 
-长训练 6300 步是上一轮的两倍，不再默认四倍。按实际 train.bin 的 117,920,140 tokens，每组 long 处理 206,438,400 个 token 位置，约 1.75 倍训练集 token 数。步数增加不等于充分收敛；应观察学习曲线和预算边界。
+每 500 步及最后一步遍历验证集。长训练每一步保存相同随机抽取的 16 个张量的权重范数、梯度范数、绝对/相对更新量及尺度；搜索不记录这份额外逐步统计。两阶段都保留原来每 50 步的相对更新/尺度记录。只保存统计量，不保存逐步完整张量。
 
-warmup 统一为各次预算的 2%：screen=63、long=126；各次 cosine 周期均按各自总步数，末端 lr 为峰值 10%。模型、batch=32、context=1024、seed=1337、fp16、β/ε、weight decay=0 等沿用现有配置。所有 long 候选从相同随机初始化出发，不从 screen 的结束状态接着训练。
+## 时间与磁盘
 
-长训练默认每一步记录固定随机抽取的 16 个张量统计，短搜索关闭额外逐步诊断以节约开销。两阶段都保留每 50 步的原相对更新记录。完整验证改为每 500 步及最后一步，checkpoint 随验证保存；所有候选的评估频率一致。
+总预算为 36×6300+6×9450=283,500 步，是上一轮两阶段方案的三倍。按此前约 1460 秒/3150 步，两张 A100 的基础估算约 18.3 小时；考虑负载和统计开销，可预留约 17–26 小时，不能保证一晚 10 小时完成。脚本不会到点杀掉任务。
 
-## 时间和磁盘估算
+默认 storage_policy=compact：
 
-总预算为 18×3150+6×6300=94,500 个更新步。两张卡理想均衡时，每张约 47,250 步，相当于初版六组总工作量的 5 倍。
+- 正在训练的任务保留最近 checkpoint.pt，可在中断后恢复；每次覆盖，不逐步累计。
+- screen 不另存 best_model.pt；成功完成后删除 checkpoint.pt，保留配置、曲线、结果、日志和初始化尺度表。
+- long 成功完成后删除完整 optimizer/RNG 断点，仅保留各组 best_model.pt；六个模型合计约 3 GB。逐步抽样统计保留用于下载。
+- 删除发生在 result.json 标记 completed 之后，并写入 storage_cleanup.json。失败/中断任务保留断点。--resume 依据完成结果跳过已完成任务，不要求其断点仍存在。
 
-按用户日志每组约 1460 秒/3150 步估计，基础总墙钟约 6.1 小时；用户实际报告六组不足一小时，则按该端到端测量推算基础量级为不足 5 小时。逐步统计、排队不均、存储和服务器负载会增加耗时，不能保证在固定 10 小时内完成。脚本不会到 10 小时自动杀掉训练。
+两张卡正常运行时，模型、临时文件和日志预计约 10–15 GB；这是估算，不是严格上限。额外导出包、失败任务和其他写盘会增加占用。150 GB 可用空间足够本轮正常运行，无需保留全部 42 份训练状态。
 
-checkpoint.pt 保存最近训练状态，best_model.pt 保存验证集最好的推理权重。每组约 2GB，24 组约 48GB，加上诊断日志和数据，建议至少留出约 60GB 可用磁盘。此为参数规模推算，实际以 du/df 为准。
+默认 min_free_gb=10：启动任务前检查余量；保存前额外计入约四份参数大小作为临时文件预算，余量不足则报错，保留上次断点。此检查不是文件系统配额，同时发生的其他写盘仍可能降低余量。显式 --storage_policy keep 可保留全部断点，但会明显增大体积。
 
-## 更新和启动
+## 清理旧实验
 
-先确认物理 1、2 号卡仍分配给你，且没有旧训练占用。以下命令均为单行。
+旧 3150/6300 步实验仅保留总结。先更新代码，确认旧训练结束。以下每条命令均为单行，在服务器执行：
 
 ```bash
 cd /data/yhu2/gzf/AdamS_Lab && git pull --ff-only
+/data/yhu2/gzf/AdamS_Lab/.venv/bin/python /data/yhu2/gzf/AdamS_Lab/repro/prune_runs.py --project_root /data/yhu2/gzf/AdamS_Lab --run_dirs runs runs_traced runs_overnight --export_dirs exports --apply
 df -h /data/yhu2/gzf/AdamS_Lab
-nohup /data/yhu2/gzf/AdamS_Lab/.venv/bin/python -u /data/yhu2/gzf/AdamS_Lab/repro/run_search.py --data_dir /data/yhu2/gzf/AdamS_Lab/data/wikitext103 --out_dir /data/yhu2/gzf/AdamS_Lab/runs_overnight --gpus 1,2 > /data/yhu2/gzf/AdamS_Lab/search.log 2>&1 < /dev/null &
 ```
 
-默认 18 次 screen 完成后才会选择 long，避免某些 lr 还未跑就作出选择；两个工作进程在所选 GPU 上取队列任务，一张卡同一时刻仅一个训练进程。所有训练子进程的控制台日志保存于对应阶段目录。中断时保留最近断点。
+清理仅针对上述存在的已识别目录：删除已结束运行的 checkpoint.pt、best_model.pt、同名临时文件，以及 tensor_stats.jsonl/relative_updates.jsonl/scales.jsonl；保留报告、曲线、metrics.jsonl、配置、结果、测试结果、s_table.csv 和抽样名单。exports 下具有有效 manifest 的导出目录也删除其中两份大压缩包，保留 manifest。数据集、虚拟环境和代码不会被清理。不删除整个文件夹，不跟随符号链接；发现活动训练/测试进程或 running 搜索则拒绝清理，未结束运行会跳过。
+
+删除旧权重和细节后无法再次测试旧模型、恢复旧训练或重新导出旧逐步诊断。项目根目录 cleanup_summary.json 记录删除清单。省略 --apply 只预览。本地代码修改不能替服务器执行删除。
+
+## 启动与检查
+
+确认分配给你的物理 0、2 号卡仍空闲，再启动一次：
 
 ```bash
-tail -f /data/yhu2/gzf/AdamS_Lab/search.log
-/data/yhu2/gzf/AdamS_Lab/.venv/bin/python /data/yhu2/gzf/AdamS_Lab/repro/run_search.py --out_dir /data/yhu2/gzf/AdamS_Lab/runs_overnight --status
+nohup /data/yhu2/gzf/AdamS_Lab/.venv/bin/python -u /data/yhu2/gzf/AdamS_Lab/repro/run_search.py --preset refined --data_dir /data/yhu2/gzf/AdamS_Lab/data/wikitext103 --out_dir /data/yhu2/gzf/AdamS_Lab/runs_refined --gpus 0,2 > /data/yhu2/gzf/AdamS_Lab/refined.log 2>&1 < /dev/null &
 ```
 
-中断后使用完全相同设置追加 --resume；已完成任务跳过，未完成但有 checkpoint 的任务恢复。中断发生在第一个 checkpoint 之前的任务会保留日志并跳过重试，需要使用新的实验目录或另行处理该失败运行。不要重复启动两个指向同一输出目录的搜索。
+每张卡同时只有一个训练进程。36 次搜索全部结束后才选六组长训练，所以搜索阶段进度显示 6300 正常。不要重复启动指向同一目录的搜索。
 
 ```bash
-nohup /data/yhu2/gzf/AdamS_Lab/.venv/bin/python -u /data/yhu2/gzf/AdamS_Lab/repro/run_search.py --data_dir /data/yhu2/gzf/AdamS_Lab/data/wikitext103 --out_dir /data/yhu2/gzf/AdamS_Lab/runs_overnight --gpus 1,2 --resume >> /data/yhu2/gzf/AdamS_Lab/search.log 2>&1 < /dev/null &
+/data/yhu2/gzf/AdamS_Lab/.venv/bin/python /data/yhu2/gzf/AdamS_Lab/repro/run_search.py --out_dir /data/yhu2/gzf/AdamS_Lab/runs_refined --status
+tail -f /data/yhu2/gzf/AdamS_Lab/refined.log
+du -sh /data/yhu2/gzf/AdamS_Lab/runs_refined
 ```
 
-## 结果和诊断
-
-最终查看 runs_overnight/report/summary.md、runs.csv、learning_curves.png。manifest.json 固定保存完整搜索设置和数据散列，long_jobs.json 记录短搜索选中的档位，selected_long.json 记录长训练按验证集选定的三组。测试只读取这三组 best_model.pt，保存为 test_best_result.json；旧流程仍默认评估最终 checkpoint，并保留原 test_result.json。
-
-报告分别列出 final val、best val、best step、AMP 跳步和耗时。如果短搜索最优点仍在 lr 边界，或长训练末期验证 loss 仍下降，就提示当前范围/预算仍可能不足。这是下一轮决策信号，不是收敛定理。若长期曲线发生排名变化，短搜索未进入前二的 lr 仍可能被漏选；本两阶段方案是节省算力的近似搜索。
-
-可在任意时刻重新生成已有部分结果报告：
+中断后以相同设置追加 --resume；完成任务跳过，有断点的未完成任务恢复。第一个断点前中断的任务会保留日志并跳过重试，需要另行处理或新建实验目录。
 
 ```bash
-/data/yhu2/gzf/AdamS_Lab/.venv/bin/python /data/yhu2/gzf/AdamS_Lab/repro/run_search.py --out_dir /data/yhu2/gzf/AdamS_Lab/runs_overnight --report_only
+nohup /data/yhu2/gzf/AdamS_Lab/.venv/bin/python -u /data/yhu2/gzf/AdamS_Lab/repro/run_search.py --preset refined --data_dir /data/yhu2/gzf/AdamS_Lab/data/wikitext103 --out_dir /data/yhu2/gzf/AdamS_Lab/runs_refined --gpus 0,2 --resume >> /data/yhu2/gzf/AdamS_Lab/refined.log 2>&1 < /dev/null &
 ```
 
-下载长训练抽样统计：
+## 汇总和下载
+
+报告为 runs_refined/report/summary.md、runs.csv、learning_curves.png。manifest.json 保存设置及数据指纹，long_jobs.json 保存筛选结果，selected_long.json 保存最终选择。测试读取所选 best_model.pt，写入 test_best_result.json。报告列出所有候选 final/best val、best step、跳步、耗时，失败点不会隐藏；完成候选不足 top_k 则拒绝进入长训练。
 
 ```bash
-cd /data/yhu2/gzf/AdamS_Lab && .venv/bin/python repro/export_diagnostics.py --runs_dir runs_overnight/long --results_dir runs_overnight/report --out_dir exports/overnight --tensor_count 16
+cat /data/yhu2/gzf/AdamS_Lab/runs_refined/report/summary.md
+/data/yhu2/gzf/AdamS_Lab/.venv/bin/python /data/yhu2/gzf/AdamS_Lab/repro/run_search.py --out_dir /data/yhu2/gzf/AdamS_Lab/runs_refined --report_only
+cd /data/yhu2/gzf/AdamS_Lab && .venv/bin/python repro/export_diagnostics.py --runs_dir runs_refined/long --results_dir runs_refined/report --out_dir exports/refined --tensor_count 16
 ```
 
-另保存 manifest.json、long_jobs.json、selected_long.json 以完整追溯搜索选择。高 lr 的发散记录和未完成点也应保留。该方案仍是单 seed 实验；有稳定优胜趋势后应再用额外 seed 检验。
+下载 exports/refined/training_diagnostics.tar.gz，包含六组长训练的抽样统计压缩 CSV、配置、汇总及曲线，不打包权重或完整张量。另保存 manifest.json、long_jobs.json、selected_long.json。单 seed 结果后续仍需额外 seed 检验。
+
+## 旧方案兼容
+
+旧 18×3150 + 6×6300 流程保留为 --preset coarse。恢复旧 runs_overnight 必须选择 coarse 并沿用当时其他设置；refined 不会自动续跑或覆盖旧结果。旧 run_grid.sh 仍保持六组 3150 步协议。

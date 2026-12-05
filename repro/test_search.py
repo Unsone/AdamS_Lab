@@ -3,12 +3,32 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from repro.run_search import choose_long_jobs, screen_jobs, training_command
+from repro.run_search import choose_long_jobs, screen_jobs, training_command, parse_args
 from repro.search_report import select_finalists, valid_best_test
 
 
 class SearchTests(unittest.TestCase):
+    def test_refined_defaults_and_compact_commands(self):
+        with patch("sys.argv", ["run_search"]):
+            args = parse_args()
+        self.assertEqual(args.gpus, ["0", "2"])
+        self.assertEqual(len(args.adam_lrs), 12)
+        self.assertEqual(len(args.scaled_lrs), 12)
+        jobs = screen_jobs(args.adam_lrs, args.scaled_lrs, args.screen_iters)
+        self.assertEqual(len(jobs), 36)
+        self.assertEqual(args.screen_iters, 6300)
+        self.assertEqual(args.long_iters, 9450)
+        self.assertEqual(args.top_k, 2)
+        self.assertEqual(args.min_free_gb, 10)
+        screen = training_command(args, jobs[0])
+        long = training_command(args, dict(jobs[0], stage="long", steps=args.long_iters))
+        self.assertIn("--no_best_model", screen)
+        self.assertNotIn("--no_best_model", long)
+        self.assertEqual(long[long.index("--warmup_iters") + 1], "189")
+        self.assertEqual(screen[screen.index("--warmup_iters") + 1], "126")
+
     def completed(self, root, job, val):
         directory = root / job["stage"] / job["name"]
         directory.mkdir(parents=True)

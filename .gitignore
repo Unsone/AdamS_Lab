@@ -18,4 +18,6 @@ runs_traced/
 repro/results_traced/
 runs_overnight/
 runs_refined/
+runs_economy/
+economy.log
 cleanup_summary.json

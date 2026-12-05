@@ -15,11 +15,14 @@ import shutil
 import subprocess
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 ROOT = Path(__file__).resolve().parent.parent
 OPTIMIZERS = ("adam", "adam_s", "adam_s_dynamic")
 PRESETS = {
+    "economy": dict(out_dir="runs_economy", screen_iters=6300, long_iters=9450,
+        adam_lrs="2e-4,3e-4,4e-4,5e-4,6e-4,8e-4",
+        scaled_lrs="0.02,0.03,0.035,0.04,0.05,0.06", storage_policy="compact"),
     "coarse": dict(out_dir="runs_overnight", screen_iters=3150, long_iters=6300,
         adam_lrs="5e-5,1e-4,2e-4,4e-4,8e-4,1.6e-3", scaled_lrs="2.5e-3,5e-3,1e-2,2e-2,4e-2,8e-2",
         storage_policy="keep"),
@@ -104,8 +107,33 @@ class Workers:
         self.stopped = threading.Event()
         self.lock = threading.Lock()
         self.children = set()
+        self.interrupted = False
+        self.gpu_pool = None
+        if args.gpus == ["auto"]:
+            try:
+                from .gpu_pool import GpuPool
+            except ImportError:
+                from gpu_pool import GpuPool
+            self.gpu_pool = GpuPool(args.out_dir / "gpu_wait_status.json",
+                min_free_gb=args.gpu_min_free_gb, max_util=args.gpu_max_util,
+                idle_seconds=args.gpu_idle_seconds, poll_seconds=args.gpu_poll_seconds)
+
+    def acquire_gpu(self, fixed_gpu):
+        if self.gpu_pool is None:
+            return fixed_gpu
+        while not self.stopped.is_set():
+            gpu = self.gpu_pool.try_acquire()
+            if gpu is not None:
+                return gpu
+            self.stopped.wait(self.args.gpu_poll_seconds)
+        raise InterruptedError("stopped while waiting for a GPU")
+
+    def release_gpu(self, gpu):
+        if self.gpu_pool is not None:
+            self.gpu_pool.release(gpu)
 
     def stop(self, signum, frame):
+        self.interrupted = self.interrupted or signum is not None
         self.stopped.set()
         with self.lock:
             for process in self.children:
@@ -147,19 +175,30 @@ class Workers:
                 if self.args.resume and (directory / "config.json").exists() and not (directory / "checkpoint.pt").exists():
                     print("NO CHECKPOINT; preserved failed run:", directory, flush=True)
                     continue
-                print("START", job["stage"], job["name"], "GPU", gpu, flush=True)
                 if shutil.disk_usage(self.args.out_dir).free < self.args.min_free_gb * 1024**3:
                     raise OSError("insufficient free disk space; no new job started")
-                ok = self.launch(training_command(self.args, job), gpu,
-                                 directory.parent / (job["name"] + ".console.log"))
+                assigned = self.acquire_gpu(gpu)
+                try:
+                    if shutil.disk_usage(self.args.out_dir).free < self.args.min_free_gb * 1024**3:
+                        raise OSError("insufficient free disk space after waiting for GPU")
+                    print("START", job["stage"], job["name"], "GPU", assigned, flush=True)
+                    ok = self.launch(training_command(self.args, job), assigned,
+                                     directory.parent / (job["name"] + ".console.log"))
+                finally:
+                    self.release_gpu(assigned)
                 print("END", job["stage"], job["name"], "ok" if ok else "failed", flush=True)
                 if ok and eligible(job, self.args.out_dir):
                     self.compact(job)
 
-        with ThreadPoolExecutor(max_workers=len(self.args.gpus)) as pool:
-            futures = [pool.submit(lane, gpu) for gpu in self.args.gpus]
-            for future in futures:
-                future.result()
+        lanes = [None] * self.args.max_parallel if self.gpu_pool else self.args.gpus
+        with ThreadPoolExecutor(max_workers=len(lanes)) as pool:
+            futures = [pool.submit(lane, gpu) for gpu in lanes]
+            try:
+                for future in as_completed(futures):
+                    future.result()
+            except BaseException:
+                self.stop(None, None)
+                raise
         if self.stopped.is_set():
             raise InterruptedError("search interrupted; restart with --resume")
 
@@ -179,7 +218,12 @@ def parse_args():
     ap.add_argument("--preset", choices=list(PRESETS), default="refined")
     ap.add_argument("--out_dir", type=Path)
     ap.add_argument("--data_dir", type=Path, default=Path("data/wikitext103"))
-    ap.add_argument("--gpus", default="0,2", help="physical GPU indices or UUIDs, comma separated")
+    ap.add_argument("--gpus", default="0,2", help="physical GPU indices/UUIDs, or auto to wait for low-load GPUs")
+    ap.add_argument("--max_parallel", type=int, default=2, help="maximum simultaneous jobs in auto mode")
+    ap.add_argument("--gpu_min_free_gb", type=float, default=40)
+    ap.add_argument("--gpu_max_util", type=int, default=10)
+    ap.add_argument("--gpu_idle_seconds", type=float, default=60)
+    ap.add_argument("--gpu_poll_seconds", type=float, default=10)
     ap.add_argument("--adam_lrs")
     ap.add_argument("--scaled_lrs")
     ap.add_argument("--screen_iters", type=int)
@@ -219,6 +263,12 @@ def parse_args():
         ap.error("invalid GPU list, search ranges, budgets or diagnostic settings")
     if not math.isfinite(args.min_free_gb) or args.min_free_gb < 0:
         ap.error("min_free_gb must be finite and nonnegative")
+    if (args.max_parallel < 1 or not 0 <= args.gpu_max_util <= 100
+            or any(not math.isfinite(v) or v <= 0 for v in
+                   (args.gpu_min_free_gb, args.gpu_idle_seconds, args.gpu_poll_seconds))
+            or ("auto" in args.gpus and args.gpus != ["auto"])
+            or (args.gpus == ["auto"] and args.device != "cuda")):
+        ap.error("invalid automatic GPU scheduling settings")
     if args.device == "cpu" and not args.tiny and not (args.status or args.report_only):
         ap.error("CPU execution is only supported for --tiny pipeline checks")
     return args
@@ -231,6 +281,9 @@ def show_status(root):
     state = read_json(root / "search_status.json")
     if state:
         print("SEARCH", state["status"], "stage=" + state["stage"], state.get("error", ""))
+    gpu_state = read_json(root / "gpu_wait_status.json")
+    if gpu_state:
+        print("GPU SCHEDULER", json.dumps(gpu_state))
     jobs = manifest["screen_jobs"] + (read_json(root / "long_jobs.json") or [])
     for job in jobs:
         directory = root / job["stage"] / job["name"]
@@ -256,7 +309,8 @@ def main(args):
         create_report(args.out_dir)
         return
     settings = vars(args).copy()
-    for key in ("resume", "status", "report_only", "gpus", "python", "preset"):
+    for key in ("resume", "status", "report_only", "gpus", "python", "preset", "max_parallel",
+                "gpu_min_free_gb", "gpu_max_util", "gpu_idle_seconds", "gpu_poll_seconds"):
         settings.pop(key)
     settings = json.loads(json.dumps(settings, default=str))
     hashes = {split: file_hash(args.data_dir / f"{split}.bin") for split in ("train", "val", "test")}
@@ -273,8 +327,14 @@ def main(args):
     else:
         save_json(args.out_dir / "manifest.json", manifest)
     if args.device == "cuda":
-        env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(args.gpus))
-        subprocess.run([args.python, "-c", f"import torch; assert torch.cuda.is_available(); assert torch.cuda.device_count()=={len(args.gpus)}"], env=env, check=True)
+        env = dict(os.environ)
+        if args.gpus == ["auto"]:
+            env.pop("CUDA_VISIBLE_DEVICES", None)
+            count_check = "torch.cuda.device_count() >= 1"
+        else:
+            env["CUDA_VISIBLE_DEVICES"] = ",".join(args.gpus)
+            count_check = f"torch.cuda.device_count() == {len(args.gpus)}"
+        subprocess.run([args.python, "-c", f"import torch; assert torch.cuda.is_available(); assert {count_check}"], env=env, check=True)
     workers = Workers(args)
     signal.signal(signal.SIGTERM, workers.stop)
     signal.signal(signal.SIGINT, workers.stop)
@@ -301,7 +361,11 @@ def main(args):
                        "--data_dir", str(args.data_dir), "--checkpoint", "best", "--device", args.device]
             if args.device == "cpu":
                 command += ["--dtype", "float32"]
-            ok = workers.launch(command, args.gpus[i % len(args.gpus)], args.out_dir / "test.console.log")
+            assigned = workers.acquire_gpu(args.gpus[i % len(args.gpus)])
+            try:
+                ok = workers.launch(command, assigned, args.out_dir / "test.console.log")
+            finally:
+                workers.release_gpu(assigned)
             if not ok:
                 raise RuntimeError("selected-model test evaluation failed; inspect test.console.log")
         create_report(args.out_dir)
@@ -309,7 +373,7 @@ def main(args):
         print("COMPLETE:", args.out_dir / "report/summary.md", flush=True)
     except BaseException as error:
         save_json(args.out_dir / "search_status.json", dict(
-            status="interrupted" if workers.stopped.is_set() else "failed", stage=stage, error=str(error)))
+            status="interrupted" if workers.interrupted else "failed", stage=stage, error=str(error)))
         create_report(args.out_dir)
         raise
 

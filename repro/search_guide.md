@@ -85,3 +85,21 @@ cd /data/yhu2/gzf/AdamS_Lab && .venv/bin/python repro/export_diagnostics.py --ru
 ## 旧方案兼容
 
 旧 18×3150 + 6×6300 流程保留为 --preset coarse。恢复旧 runs_overnight 必须选择 coarse 并沿用当时其他设置；refined 不会自动续跑或覆盖旧结果。旧 run_grid.sh 仍保持六组 3150 步协议。
+
+## 算力紧张时：精简方案与自动等待
+
+--preset economy 将每种算法候选数减为 6 个，搜索仍为 6300 步；各取前二，共六组 9450 步长训练。Adam 网格为 2e-4、3e-4、4e-4、5e-4、6e-4、8e-4；固定/动态 Adam-S 为 0.02、0.03、0.035、0.04、0.05、0.06。总预算 170,100 步，比 refined 少 40%；节省存储与逐步抽样设置不变。
+
+--gpus auto 在服务器本地等待资源，无需电脑或 SSH 一直连接。每 10 秒读取所有卡的使用率和剩余显存，某卡所有连续采样至少 60 秒均满足使用率 ≤10%、剩余显存 ≥40 GiB 才派发任务；最多同时训练两组。一张卡符合就可以先开一组，不必等齐两张。训练/测试完成后重新选择，每组运行中不会迁移或中断。
+
+这只是本次搜索内部的分配，不是集群资源锁；其他用户仍可使用同一张卡。脚本不停止其他进程。自动等待结束后，其他负载仍可能变化，因此不能保证独占或固定完成时间。没有满足条件的卡时只等待，不反复启动失败训练。监测错误会重试，并重置低负载计时。全部实验完成后，进程及检查自动结束，不会重复开启下一套实验。
+
+```bash
+nohup /data/yhu2/gzf/AdamS_Lab/.venv/bin/python -u /data/yhu2/gzf/AdamS_Lab/repro/run_search.py --preset economy --gpus auto --out_dir /data/yhu2/gzf/AdamS_Lab/runs_economy --data_dir /data/yhu2/gzf/AdamS_Lab/data/wikitext103 > /data/yhu2/gzf/AdamS_Lab/economy.log 2>&1 < /dev/null &
+/data/yhu2/gzf/AdamS_Lab/.venv/bin/python /data/yhu2/gzf/AdamS_Lab/repro/run_search.py --out_dir /data/yhu2/gzf/AdamS_Lab/runs_economy --status
+tail -n 30 /data/yhu2/gzf/AdamS_Lab/economy.log
+```
+
+GPU WAIT 表示排队，GPU ASSIGNED/START 才表示开始派发。gpu_wait_status.json 记录最近采样、低负载持续秒数和本搜索已分配的卡。--gpu_min_free_gb、--gpu_max_util、--gpu_idle_seconds、--gpu_poll_seconds 可调整门槛，--max_parallel 调整并发上限；这些资源参数不改变实验数学协议，可以在 --resume 时更换。
+
+同一输出目录只能启动一个调度进程；不要将固定卡旧任务和自动等待的新任务同时启动。已有 economy 运行中断后，原命令加 --resume 恢复。

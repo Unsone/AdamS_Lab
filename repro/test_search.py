@@ -5,11 +5,46 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from repro.run_search import choose_long_jobs, screen_jobs, training_command, parse_args
+from repro.run_search import Workers, choose_long_jobs, screen_jobs, training_command, parse_args
 from repro.search_report import select_finalists, valid_best_test
 
 
 class SearchTests(unittest.TestCase):
+    def test_worker_error_stops_other_waiters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("sys.argv", ["run_search", "--out_dir", tmp, "--gpus", "0,1"]):
+                args = parse_args()
+            args.min_free_gb = 0
+            workers = Workers(args)
+            import threading
+            second = threading.Event()
+
+            def launch(command, gpu, log_path):
+                if gpu == "0":
+                    second.wait(timeout=2)
+                    raise RuntimeError("synthetic launch error")
+                second.set()
+                workers.stopped.wait(timeout=3)
+                return False
+
+            with patch.object(workers, "launch", side_effect=launch):
+                with self.assertRaisesRegex(RuntimeError, "synthetic launch error"):
+                    workers.train(screen_jobs([.0004], [.04], 6300))
+            self.assertTrue(workers.stopped.is_set())
+            self.assertFalse(workers.interrupted)
+
+    def test_economy_automatic_gpu_search_budget(self):
+        with patch("sys.argv", ["run_search", "--preset", "economy", "--gpus", "auto"]):
+            args = parse_args()
+        jobs = screen_jobs(args.adam_lrs, args.scaled_lrs, args.screen_iters)
+        self.assertEqual(len(jobs), 18)
+        self.assertEqual(sum(j["steps"] for j in jobs) + 3 * args.top_k * args.long_iters, 170100)
+        self.assertEqual(args.long_iters, 9450)
+        self.assertEqual(args.max_parallel, 2)
+        self.assertEqual(args.storage_policy, "compact")
+        self.assertEqual(args.gpu_idle_seconds, 60)
+        self.assertEqual(args.gpu_min_free_gb, 40)
+
     def test_refined_defaults_and_compact_commands(self):
         with patch("sys.argv", ["run_search"]):
             args = parse_args()
